@@ -1,0 +1,592 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=0.82in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{amsmath,amssymb}
+\usepackage{listings}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usepackage{hyperref}
+\usepackage{caption}
+\usepackage{fancyhdr}
+
+\usetikzlibrary{arrows.meta,positioning,fit,calc,shapes.geometric}
+
+\definecolor{ink}{HTML}{172026}
+\definecolor{muted}{HTML}{5F6B76}
+\definecolor{linegray}{HTML}{D6DEE5}
+\definecolor{paperblue}{HTML}{246BFE}
+\definecolor{paperteal}{HTML}{009E8E}
+\definecolor{paperred}{HTML}{D64045}
+\definecolor{paperamber}{HTML}{D08B00}
+\definecolor{softblue}{HTML}{EDF4FF}
+\definecolor{softteal}{HTML}{E9F8F5}
+\definecolor{softred}{HTML}{FFF0F1}
+\definecolor{softgray}{HTML}{F5F7FA}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=paperblue,
+  citecolor=paperteal,
+  urlcolor=paperblue,
+  pdftitle={Compiler-in-the-Loop Code Generation},
+  pdfauthor={Nikit Phadke}
+}
+
+\pagestyle{fancy}
+\setlength{\headheight}{14pt}
+\fancyhf{}
+\lhead{\textcolor{muted}{Compiler-in-the-Loop Code Generation}}
+\rhead{\textcolor{muted}{PoC Report}}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\renewcommand{\arraystretch}{1.18}
+
+\lstdefinestyle{code}{
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{paperblue}\bfseries,
+  commentstyle=\color{muted},
+  stringstyle=\color{paperteal},
+  columns=fullflexible,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{linegray},
+  backgroundcolor=\color{softgray},
+  xleftmargin=2pt,
+  xrightmargin=2pt
+}
+\lstset{style=code}
+
+\newsavebox{\claimboxstore}
+\newenvironment{claimbox}
+  {\begin{center}\begin{lrbox}{\claimboxstore}\begin{minipage}{0.88\linewidth}}
+  {\end{minipage}\end{lrbox}\begin{tikzpicture}
+    \node[draw=paperblue, fill=softblue, rounded corners=2mm, line width=0.8pt,
+          inner sep=9pt, text width=0.90\linewidth] {\usebox{\claimboxstore}};
+  \end{tikzpicture}\end{center}}
+
+\newsavebox{\resultboxstore}
+\newenvironment{resultbox}
+  {\begin{center}\begin{lrbox}{\resultboxstore}\begin{minipage}{0.88\linewidth}}
+  {\end{minipage}\end{lrbox}\begin{tikzpicture}
+    \node[draw=paperteal, fill=softteal, rounded corners=2mm, line width=0.8pt,
+          inner sep=9pt, text width=0.90\linewidth] {\usebox{\resultboxstore}};
+  \end{tikzpicture}\end{center}}
+
+\title{\vspace{-1.0em}
+{\Huge \bfseries Compiler-in-the-Loop Code Generation}\\[0.35em]
+{\Large A validation-first agent architecture for type-safe multi-file software synthesis}\\[0.75em]
+{\large Proof-of-concept report, TypeScript target, DeepSeek experiments}
+}
+\author{Nikit Phadke}
+\date{June 2026}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\begin{claimbox}
+\textbf{Thesis.} Agentic coding systems should not treat compilation as a late terminal-side debugging step. They should make the compiler an internal verifier inside the generation loop, so broken cross-file code is repaired before final output is exposed to the developer.
+\end{claimbox}
+
+\begin{abstract}
+Modern coding agents can write files, run shell commands, observe failures, and patch code in a reactive loop. This has made software synthesis more useful, but it also means that users routinely experience intermediate broken states: invalid imports, mismatched request types, missing dependencies, and cross-file contract drift. We present \textbf{CITL}, a compiler-in-the-loop architecture for code generation. CITL generates a multi-file TypeScript project, validates it against the TypeScript compiler using an in-memory virtual project, enriches diagnostics with source context and declaration summaries, and revises code before rendering the final project to disk. We compare four strategies using the same DeepSeek model on an Express/JWT REST API task: one-shot generation, a Cline-style reactive terminal loop, batch-CITL, and filewise-CITL. In the observed run, one-shot generation leaked 12 external TypeScript errors; the reactive loop recovered in 3 calls but still exposed 12 compiler failures to the terminal loop; batch-CITL reached a clean external \texttt{tsc --noEmit} result in the same 3 calls while leaking 0 errors; filewise-CITL leaked 0 errors but used 8 calls. These results support a sharper claim: the advantage is not simply more iteration, but better placement of semantic validation inside the agent loop.
+\end{abstract}
+
+\vspace{0.7em}
+\begin{center}
+\begin{tikzpicture}
+  \node[draw=paperblue, fill=softblue, rounded corners=2mm, line width=0.8pt, text width=0.88\linewidth, inner sep=9pt] {
+  \textbf{Main result.} Batch-CITL matches the reactive agent's 3-call budget while preventing compiler failures from leaking to the user-facing workflow: \textbf{3 calls, 3 compiler passes, 0 leaked errors, clean external TypeScript build}.};
+\end{tikzpicture}
+\end{center}
+
+\newpage
+\tableofcontents
+\newpage
+
+\section{Motivation}
+
+The current generation of coding agents increasingly resembles an interactive software engineer: the agent writes files, runs commands, reads terminal output, patches code, and repeats. Tools such as Cline describe this style directly: an agent can read and write files, execute terminal commands, use browsers, and operate with human-in-the-loop approval \cite{cline-overview,cline-cli}. This is a major step beyond autocomplete.
+
+However, the loop has an important inefficiency: validation often happens \emph{after} the project has already been written to disk and exposed as a broken state. The agent then reacts to raw terminal output. That workflow can succeed, but it pays for correctness through downstream debugging:
+
+\begin{itemize}
+  \item invalid imports are discovered only after files are rendered;
+  \item type contract drift is discovered after call sites fail;
+  \item missing dependency declarations are discovered after external commands fail;
+  \item users or approval layers may see, review, or approve intermediate broken edits.
+\end{itemize}
+
+The core proposal of CITL is to move semantic validation inward. Rather than treating \texttt{tsc} as a terminal command that the agent runs after writing files, CITL treats the compiler as an internal oracle. It validates a virtual project graph, enriches errors with precise context, and asks the model to revise before rendering a final artifact.
+
+\subsection{The claim}
+
+\begin{claimbox}
+\textbf{CITL is a better agentic loop, not merely a more expensive one-shot alternative.}
+The fair comparison is not one-shot generation versus CITL. The fair comparison is a reactive terminal-debugging loop versus a compiler-mediated validation loop. Both can iterate. CITL's advantage is that the compiler is placed before final output exposure.
+\end{claimbox}
+
+\section{System Overview}
+
+CITL targets TypeScript in the proof of concept because TypeScript offers a mature compiler API, native cross-file module resolution, declaration emission, and an in-memory \texttt{CompilerHost}. The implementation has four layers:
+
+\begin{enumerate}
+  \item \textbf{LLM layer}: plans and generates code. The PoC supports a mock provider and a DeepSeek-compatible raw HTTP provider.
+  \item \textbf{Virtual project}: stores generated files in memory and exposes them to TypeScript through a custom compiler host.
+  \item \textbf{Compiler bridge}: runs diagnostics, extracts declaration summaries, and enriches compiler errors.
+  \item \textbf{Renderer}: writes only the validated project to disk.
+\end{enumerate}
+
+\begin{figure}[t]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  node distance=10mm and 13mm,
+  block/.style={draw, rounded corners=2mm, align=center, minimum height=9mm, inner sep=6pt, line width=0.8pt},
+  blue/.style={block, fill=softblue, draw=paperblue},
+  teal/.style={block, fill=softteal, draw=paperteal},
+  gray/.style={block, fill=softgray, draw=linegray},
+  red/.style={block, fill=softred, draw=paperred},
+  arrow/.style={-{Latex[length=2.2mm]}, line width=0.75pt, draw=ink}
+]
+  \node[blue] (prompt) {User\\purpose};
+  \node[blue, right=of prompt] (planner) {Planner\\manifest};
+  \node[blue, right=of planner] (generator) {Generator\\source files};
+  \node[teal, below=of generator] (vproj) {Virtual Project\\\texttt{Map<path, source>}};
+  \node[teal, left=of vproj] (compiler) {Compiler Bridge\\diagnostics + declarations};
+  \node[red, below=of compiler] (feedback) {Feedback\\revision prompt};
+  \node[gray, right=of vproj] (renderer) {Renderer\\validated output};
+  \node[gray, right=of renderer] (disk) {Project on disk\\\texttt{tsc --noEmit = 0}};
+
+  \draw[arrow] (prompt) -- (planner);
+  \draw[arrow] (planner) -- (generator);
+  \draw[arrow] (generator) -- (vproj);
+  \draw[arrow] (vproj) -- (compiler);
+  \draw[arrow] (compiler) -- node[left, font=\small, color=muted] {errors} (feedback);
+  \draw[arrow] (feedback.east) -| (generator.south);
+  \draw[arrow] (vproj) -- node[above, font=\small, color=muted] {clean} (renderer);
+  \draw[arrow] (renderer) -- (disk);
+
+  \node[draw=linegray, dashed, rounded corners=2mm, fit=(generator)(vproj)(compiler)(feedback), inner sep=9pt,
+        label={[font=\small\bfseries,color=muted]above:Compiler-mediated agent loop}] {};
+	\end{tikzpicture}
+}
+\caption{CITL architecture. The compiler is not a terminal-side afterthought; it is a first-class feedback channel inside the generation loop.}
+\label{fig:architecture}
+\end{figure}
+
+\section{Architecture in Detail}
+
+\subsection{Virtual project}
+
+The virtual project is an in-memory representation of the generated codebase:
+
+\begin{lstlisting}[caption={Virtual project interface, abridged.}]
+interface VirtualProject {
+  addFile(path: string, content: string): void;
+  updateFile(path: string, content: string): void;
+  getFile(path: string): string | undefined;
+  getAllFiles(): Map<string, string>;
+  validate(): DiagnosticBundle;
+  getTypeDeclarations(): string;
+}
+\end{lstlisting}
+
+The key is the compiler host. Generated files are served from memory; dependency declarations are resolved through the local \texttt{node\_modules}. This gives the system a project graph without writing intermediate broken code to disk.
+
+\subsection{Compiler bridge}
+
+The bridge wraps the TypeScript Compiler API:
+
+\begin{itemize}
+  \item creates \texttt{ts.Program} instances from virtual files;
+  \item runs \texttt{ts.getPreEmitDiagnostics(program)};
+  \item classifies diagnostics by file and severity;
+  \item extracts line/column and source snippets;
+  \item emits \texttt{.d.ts} summaries for the generated type surface;
+  \item produces heuristic repair hints for common error codes.
+\end{itemize}
+
+\begin{table}[h]
+\centering
+\caption{Diagnostic enrichment used by the feedback loop.}
+\label{tab:diagnostics}
+\begin{tabularx}{\linewidth}{>{\bfseries}l l X}
+\toprule
+TS code & Meaning & Feedback signal \\
+\midrule
+2304 & Cannot find name & Import or declare the missing symbol. \\
+2305 & No exported member & Show available exports from generated modules. \\
+2322 & Assignment mismatch & Extract actual and expected type strings. \\
+2345 & Argument mismatch & Identify call-site conversion or signature mismatch. \\
+2339 & Missing property & Point to property drift in shared interfaces. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Declaration summaries as semantic compression}
+
+Instead of sending every implementation line back to the model, CITL can send a compact declaration graph:
+
+\begin{lstlisting}[caption={Example declaration summary fragment.}]
+export interface User {
+  id: number;
+  email: string;
+  role: UserRole;
+}
+export interface UserStore {
+  list(): User[];
+  getById(id: number): User | undefined;
+  create(input: NewUser): User;
+}
+\end{lstlisting}
+
+This is the essential compression step. The model sees the public cross-file contract without needing to infer it from raw source.
+
+\section{Loop Designs Compared}
+
+We compare four strategies.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  lane/.style={draw, rounded corners=2mm, minimum width=0.93\linewidth, minimum height=12mm, align=left, inner sep=7pt},
+  arr/.style={-{Latex[length=2mm]}, line width=0.7pt}
+]
+  \node[lane, fill=softred, draw=paperred] (one) {\textbf{One-shot baseline:} generate project $\rightarrow$ render $\rightarrow$ external \texttt{tsc}; failures leak to user workflow.};
+  \node[lane, fill=softgray, draw=linegray, below=5mm of one] (reactive) {\textbf{Reactive agent:} generate $\rightarrow$ render $\rightarrow$ run terminal command $\rightarrow$ observe raw errors $\rightarrow$ patch; succeeds through exposed debugging.};
+  \node[lane, fill=softteal, draw=paperteal, below=5mm of reactive] (batch) {\textbf{Batch-CITL:} generate whole virtual project $\rightarrow$ internal compiler validation $\rightarrow$ revise all failing files in one call $\rightarrow$ render only when clean.};
+  \node[lane, fill=softblue, draw=paperblue, below=5mm of batch] (filewise) {\textbf{Filewise-CITL:} plan files $\rightarrow$ generate with type graph context $\rightarrow$ internal compiler validation $\rightarrow$ revise failing files.};
+\end{tikzpicture}
+\caption{The distinction is where validation happens. Reactive agents can recover, but they discover errors after rendering. CITL catches errors before final output exposure.}
+\label{fig:loops}
+\end{figure}
+
+\subsection{Batch-CITL algorithm}
+
+Batch-CITL is the call-efficient form of the architecture:
+
+\begin{lstlisting}[caption={Batch-CITL pseudocode.}]
+project = LLM.generateWholeProject(prompt)
+diagnostics = compiler.validate(project)
+
+while diagnostics.hasErrors and cycles < 3:
+  patch = LLM.reviseProject(
+    files = project.files,
+    diagnostics = diagnostics,
+    declarations = compiler.declarations(project)
+  )
+  project.apply(patch)
+  diagnostics = compiler.validate(project)
+
+if diagnostics.clean:
+  renderer.write(project)
+else:
+  fail with annotated diagnostics
+\end{lstlisting}
+
+This is the strategy most directly responsive to the cost concern. It typically uses one generation call plus one repair call per failed compiler pass.
+
+\section{Experimental Method}
+
+\subsection{Task}
+
+The prompt used in the comparison:
+
+\begin{quote}
+Generate a REST API with Express. It should have a User model with id, email, and role fields. Include CRUD routes, JWT authentication middleware, and a simple in-memory data store. All files must be fully typed.
+\end{quote}
+
+\subsection{Model and environment}
+
+\begin{itemize}
+  \item Model provider: DeepSeek-compatible chat completion API.
+  \item Target language: TypeScript.
+  \item Validation: internal TypeScript Compiler API plus independent external \texttt{tsc --noEmit}.
+  \item Output size: 4--6 TypeScript files, matching the PoC specification.
+  \item Maximum repair cycles: 3.
+\end{itemize}
+
+\subsection{Metrics}
+
+The experiment records:
+
+\begin{table}[h]
+\centering
+\caption{Metrics used to compare loop quality.}
+\label{tab:metrics}
+\begin{tabularx}{\linewidth}{>{\bfseries}l X}
+\toprule
+Metric & Definition \\
+\midrule
+LLM calls & Number of model calls required by the strategy. \\
+Compiler passes & Number of validation passes run until clean or failure. \\
+Error path & Sequence of compiler error counts across passes. \\
+Leaked errors & External TypeScript errors exposed to the user-facing terminal/rendered workflow. \\
+Tokens & Provider-reported total tokens used. \\
+Wall-clock time & End-to-end time in milliseconds. \\
+Clean final & Whether independent external \texttt{tsc --noEmit} exits successfully. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Results}
+
+\subsection{Headline comparison}
+
+\begin{table}[h]
+\centering
+\caption{Four-way DeepSeek comparison on the Express/JWT REST API task.}
+\label{tab:headline}
+\begin{tabularx}{\linewidth}{l c r r l r r r}
+\toprule
+Strategy & Clean & Calls & Passes & Error path & Leaked & Tokens & Time (s) \\
+\midrule
+One-shot baseline & No & 1 & 1 & 12 & 12 & 2,649 & 14.0 \\
+Reactive agent & Yes & 3 & 3 & 12 $\rightarrow$ 1 $\rightarrow$ 0 & 12 & 11,212 & 31.5 \\
+Batch-CITL & Yes & 3 & 3 & 11 $\rightarrow$ 1 $\rightarrow$ 0 & 0 & 12,259 & 29.3 \\
+Filewise-CITL & Yes & 8 & 2 & 1 $\rightarrow$ 0 & 0 & 11,388 & 23.5 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{resultbox}
+\textbf{Interpretation.} The reactive agent and batch-CITL both reached a clean project in 3 calls. The difference is exposure: the reactive loop leaked 12 compiler errors into the terminal/debugging workflow, while batch-CITL leaked 0. This isolates the architectural benefit: semantic validation is moved before user-visible output.
+\end{resultbox}
+
+\subsection{Graphs}
+
+\begin{center}
+\begin{minipage}[b]{0.48\linewidth}
+\centering
+\begin{tikzpicture}[x=0.86cm,y=0.52cm]
+  \draw[draw=linegray] (0,0) -- (0,8.7) -- (5.2,8.7);
+  \foreach \y in {0,2,4,6,8} {
+    \draw[draw=linegray] (0,\y) -- (5.2,\y);
+    \node[left, font=\scriptsize, color=muted] at (0,\y) {\y};
+  }
+  \draw[fill=paperblue, draw=paperblue] (0.7,0) rectangle ++(0.48,1);
+  \node[above, font=\scriptsize] at (0.94,1) {1};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (1.00,-0.15) {One};
+  \draw[fill=paperblue, draw=paperblue] (1.8,0) rectangle ++(0.48,3);
+  \node[above, font=\scriptsize] at (2.04,3) {3};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (2.10,-0.15) {Reactive};
+  \draw[fill=paperteal, draw=paperteal] (2.9,0) rectangle ++(0.48,3);
+  \node[above, font=\scriptsize] at (3.14,3) {3};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (3.20,-0.15) {Batch};
+  \draw[fill=paperblue, draw=paperblue] (4.0,0) rectangle ++(0.48,8);
+  \node[above, font=\scriptsize] at (4.24,8) {8};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (4.30,-0.15) {Filewise};
+  \node[rotate=90, font=\small, color=muted] at (-0.75,4.35) {LLM calls};
+\end{tikzpicture}
+\par\smallskip{\small (a) Calls to final state.}
+\end{minipage}
+\hfill
+\begin{minipage}[b]{0.48\linewidth}
+\centering
+\begin{tikzpicture}[x=0.86cm,y=0.34cm]
+  \draw[draw=linegray] (0,0) -- (0,13) -- (5.2,13);
+  \foreach \y in {0,3,6,9,12} {
+    \draw[draw=linegray] (0,\y) -- (5.2,\y);
+    \node[left, font=\scriptsize, color=muted] at (0,\y) {\y};
+  }
+  \draw[fill=paperred, draw=paperred] (0.7,0) rectangle ++(0.48,12);
+  \node[above, font=\scriptsize] at (0.94,12) {12};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (1.00,-0.2) {One};
+  \draw[fill=paperred, draw=paperred] (1.8,0) rectangle ++(0.48,12);
+  \node[above, font=\scriptsize] at (2.04,12) {12};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (2.10,-0.2) {Reactive};
+  \draw[fill=paperteal, draw=paperteal] (2.9,0) rectangle ++(0.48,0.04);
+  \node[above, font=\scriptsize] at (3.14,0.04) {0};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (3.20,-0.2) {Batch};
+  \draw[fill=paperteal, draw=paperteal] (4.0,0) rectangle ++(0.48,0.04);
+  \node[above, font=\scriptsize] at (4.24,0.04) {0};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (4.30,-0.2) {Filewise};
+  \node[rotate=90, font=\small, color=muted] at (-0.75,6.5) {Leaked TS errors};
+\end{tikzpicture}
+\par\smallskip{\small (b) Errors exposed to the workflow.}
+\end{minipage}
+\captionof{figure}{Call budget alone does not capture agent quality. Batch-CITL and reactive-agent use the same number of calls, but only CITL prevents compiler failures from leaking.}
+\label{fig:calls-leaks}
+\end{center}
+
+\begin{center}
+\begin{minipage}[b]{0.48\linewidth}
+\centering
+\begin{tikzpicture}[x=0.86cm,y=0.48cm]
+  \draw[draw=linegray] (0,0) -- (0,6.5) -- (5.2,6.5);
+  \foreach \y/\lab in {0/0,2/4k,4/8k,6/12k} {
+    \draw[draw=linegray] (0,\y) -- (5.2,\y);
+    \node[left, font=\scriptsize, color=muted] at (0,\y) {\lab};
+  }
+  \draw[fill=paperteal, draw=paperteal] (0.7,0) rectangle ++(0.48,1.32);
+  \node[above, rotate=90, anchor=west, font=\scriptsize] at (0.94,1.32) {2649};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (1.00,-0.15) {One};
+  \draw[fill=paperteal, draw=paperteal] (1.8,0) rectangle ++(0.48,5.61);
+  \node[above, rotate=90, anchor=west, font=\scriptsize] at (2.04,5.61) {11212};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (2.10,-0.15) {Reactive};
+  \draw[fill=paperteal, draw=paperteal] (2.9,0) rectangle ++(0.48,6.13);
+  \node[above, rotate=90, anchor=west, font=\scriptsize] at (3.14,6.13) {12259};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (3.20,-0.15) {Batch};
+  \draw[fill=paperteal, draw=paperteal] (4.0,0) rectangle ++(0.48,5.69);
+  \node[above, rotate=90, anchor=west, font=\scriptsize] at (4.24,5.69) {11388};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (4.30,-0.15) {Filewise};
+  \node[rotate=90, font=\small, color=muted] at (-0.75,3.25) {Tokens};
+\end{tikzpicture}
+\par\smallskip{\small (a) Token usage.}
+\end{minipage}
+\hfill
+\begin{minipage}[b]{0.48\linewidth}
+\centering
+\begin{tikzpicture}[x=0.86cm,y=0.18cm]
+  \draw[draw=linegray] (0,0) -- (0,35) -- (5.2,35);
+  \foreach \y in {0,10,20,30} {
+    \draw[draw=linegray] (0,\y) -- (5.2,\y);
+    \node[left, font=\scriptsize, color=muted] at (0,\y) {\y};
+  }
+  \draw[fill=paperamber, draw=paperamber] (0.7,0) rectangle ++(0.48,14.0);
+  \node[above, font=\scriptsize] at (0.94,14.0) {14.0};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (1.00,-0.6) {One};
+  \draw[fill=paperamber, draw=paperamber] (1.8,0) rectangle ++(0.48,31.5);
+  \node[above, font=\scriptsize] at (2.04,31.5) {31.5};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (2.10,-0.6) {Reactive};
+  \draw[fill=paperamber, draw=paperamber] (2.9,0) rectangle ++(0.48,29.3);
+  \node[above, font=\scriptsize] at (3.14,29.3) {29.3};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (3.20,-0.6) {Batch};
+  \draw[fill=paperamber, draw=paperamber] (4.0,0) rectangle ++(0.48,23.5);
+  \node[above, font=\scriptsize] at (4.24,23.5) {23.5};
+  \node[below, rotate=25, anchor=east, font=\scriptsize] at (4.30,-0.6) {Filewise};
+  \node[rotate=90, font=\small, color=muted] at (-0.75,17.5) {Seconds};
+\end{tikzpicture}
+\par\smallskip{\small (b) Wall-clock time.}
+\end{minipage}
+\captionof{figure}{Batch-CITL has similar cost to a reactive loop while eliminating leaked compiler failures.}
+\label{fig:costs}
+\end{center}
+
+\begin{center}
+\begin{tikzpicture}[x=2.0cm,y=0.34cm]
+  \draw[draw=linegray] (0,0) -- (0,13) -- (3.4,13);
+  \draw[draw=linegray] (0,0) -- (3.4,0);
+  \foreach \y in {0,3,6,9,12} {
+    \draw[draw=linegray] (0,\y) -- (3.4,\y);
+    \node[left, font=\scriptsize, color=muted] at (0,\y) {\y};
+  }
+  \foreach \x/\lab in {0.5/1,1.5/2,2.5/3} {
+    \draw[draw=linegray] (\x,0) -- (\x,-0.15);
+    \node[below, font=\scriptsize] at (\x,-0.25) {\lab};
+  }
+  \draw[line width=1.2pt, color=paperred] (0.5,12) -- (1.5,1) -- (2.5,0);
+  \foreach \p in {(0.5,12),(1.5,1),(2.5,0)} \fill[color=paperred] \p circle (2pt);
+  \draw[line width=1.2pt, color=paperteal] (0.5,11) -- (1.5,1) -- (2.5,0);
+  \foreach \p in {(0.5,11),(1.5,1),(2.5,0)} \fill[color=paperteal] \p rectangle ++(0.06,0.06);
+  \draw[line width=1.2pt, color=paperblue] (0.5,1) -- (1.5,0);
+  \foreach \p in {(0.5,1),(1.5,0)} \fill[color=paperblue] \p circle (2pt);
+  \node[below, font=\small, color=muted] at (1.7,-1.05) {Compiler pass};
+  \node[rotate=90, font=\small, color=muted] at (-0.55,6.5) {TypeScript error count};
+  \draw[color=paperred, line width=1.2pt] (2.05,12.35) -- (2.35,12.35);
+  \node[right, font=\scriptsize] at (2.38,12.35) {Reactive};
+  \draw[color=paperteal, line width=1.2pt] (2.05,11.35) -- (2.35,11.35);
+  \node[right, font=\scriptsize] at (2.38,11.35) {Batch};
+  \draw[color=paperblue, line width=1.2pt] (2.05,10.35) -- (2.35,10.35);
+  \node[right, font=\scriptsize] at (2.38,10.35) {Filewise};
+\end{tikzpicture}
+\captionof{figure}{Error convergence. Reactive repair and batch-CITL both converge in three compiler passes; CITL performs the convergence before rendering final output.}
+\label{fig:convergence}
+\end{center}
+
+\section{What Failed in the Baseline}
+
+The one-shot baseline produced a realistic set of LLM code-generation failures:
+
+\begin{itemize}
+  \item use of \texttt{uuid} without declaring or installing the dependency;
+  \item an \texttt{AuthenticatedRequest} type that did not structurally extend Express \texttt{Request};
+  \item repeated Express overload failures for route handlers;
+  \item missing \texttt{params}, \texttt{body}, and \texttt{headers} properties on the custom request type;
+  \item a role string type mismatch at an update call site.
+\end{itemize}
+
+These failures are exactly where compiler-in-the-loop validation is valuable: they are cross-file, structural, and semantically precise. They are not well captured by syntax checks or code formatting.
+
+\section{Why This Matters for Agent Design}
+
+\subsection{A better placement of tools}
+
+Reactive agents use tools after an edit. CITL uses the compiler as part of generation. This changes the semantics of the loop:
+
+\begin{table}[h]
+\centering
+\caption{Reactive loop versus compiler-mediated loop.}
+\label{tab:reactive-vs-citl}
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+Property & Reactive terminal loop & Compiler-in-the-loop \\
+\midrule
+Validation timing & After files are written & Before final render \\
+Feedback form & Raw terminal output & Structured diagnostics plus type graph \\
+User exposure & Broken states can be visible & Broken states remain internal \\
+Repair target & Whole workspace or terminal failure & Specific compiler-rejected contracts \\
+Best use & Runtime, UI, integration failures & Static type, import, symbol, and signature failures \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{The cost story}
+
+The first instinct is to ask whether CITL is more expensive. The observed results suggest a more useful question:
+
+\begin{quote}
+\emph{For the same repair budget, how many invalid states does the system expose?}
+\end{quote}
+
+In the observed benchmark, reactive-agent and batch-CITL both used 3 model calls. Reactive-agent exposed 12 compiler failures into the terminal loop. Batch-CITL exposed 0. This is the central efficiency argument: not fewer calls in isolation, but fewer failed external states per successful deliverable.
+
+\section{Limitations}
+
+This report is a proof of concept, not a full benchmark suite.
+
+\begin{itemize}
+  \item The experiment uses one primary prompt. A larger benchmark should include many prompts, multiple models, and repeated trials.
+  \item The reactive-agent baseline approximates a Cline-style loop but is not an official Cline run.
+  \item The PoC validates static TypeScript correctness, not runtime behavior or API semantics.
+  \item The current revision prompt is simple; better diagnostic packing and dependency-aware patch selection should reduce batch-CITL calls further.
+  \item The filewise strategy can reduce initial errors but pays a high call count; hybrid strategies may dominate both extremes.
+\end{itemize}
+
+\section{Roadmap}
+
+\begin{enumerate}
+  \item \textbf{Hybrid batch planning}: generate a manifest and all files in one call, then revise in batches by dependency layer.
+  \item \textbf{Diagnostic minimization}: group equivalent TypeScript overload failures and send one representative error plus affected call sites.
+  \item \textbf{Dependency policy}: reject undeclared external imports inside the virtual compiler before rendering.
+  \item \textbf{Runtime validation}: add generated tests and execute them after compiler validation.
+  \item \textbf{Existing-project editing}: support semantic edits to a pre-existing project graph rather than generation from scratch.
+  \item \textbf{Benchmark suite}: compare against official agent CLIs where possible, recording calls, tool invocations, approval points, leaked errors, and time-to-clean.
+\end{enumerate}
+
+\section{Conclusion}
+
+CITL demonstrates that compiler feedback can be elevated from a terminal-side debugging tool to a first-class internal control signal for agentic generation. The proof-of-concept result is intentionally modest but important: batch-CITL reached the same 3-call success budget as a reactive coding loop, while preventing all compiler errors from leaking into the user-visible workflow. That is the architectural premise. Future coding agents should treat compilers, type checkers, linters, and test runners not merely as commands to run after edits, but as semantic oracles inside the generative loop.
+
+\begin{thebibliography}{9}
+\bibitem{cline-overview}
+Cline. \textit{Cline Overview}. \url{https://docs.cline.bot/cline-overview}. Accessed June 2026.
+
+\bibitem{cline-cli}
+Cline. \textit{Cline CLI Overview}. \url{https://docs.cline.bot/cline-cli/overview}. Accessed June 2026.
+
+\bibitem{typescript-compiler}
+Microsoft TypeScript. \textit{Compiler API}. \url{https://github.com/microsoft/TypeScript/wiki/Using-the-Compiler-API}. Accessed June 2026.
+\end{thebibliography}
+
+\end{document}

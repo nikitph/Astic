@@ -1,0 +1,28 @@
+{
+  "name": "citl",
+  "version": "0.1.0",
+  "description": "Compiler-in-the-loop agentic TypeScript code generator PoC",
+  "type": "module",
+  "bin": {
+    "citl": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:e2e": "vitest run test/e2e.test.ts",
+    "citl": "tsx src/index.ts",
+    "experiment": "tsx src/experiment.ts"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "typescript": "^5.9.3"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.25",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/node": "^20.19.25",
+    "tsx": "^4.20.6",
+    "vitest": "^2.1.9"
+  }
+}
